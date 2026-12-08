@@ -4,7 +4,8 @@
 One file, standard library only. Subcommands:
 
   slate     KenPom FanMatch text + PropLine bulk odds  -> edge board for every game
-  build     edge board (+ promo rules)                 -> the best slips, labeled EDGE / FAIR / OVERRIDE
+  spreads   FanMatch text + PropLine bulk odds          -> every spread scored against the sharp line
+  build     edge board (+ spread scan, promo rules)    -> the best slips, labeled EDGE / FAIR / OVERRIDE
   ladder    PropLine event odds + player game logs     -> overs-only alt-line board
   cover     KenPom margin + win% + spread              -> cover probability
   parlay    legs (+ book price, boost, bonus bet)      -> price, book tax, cash chance, EV
@@ -27,7 +28,7 @@ import statistics
 import sys
 from statistics import NormalDist
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 ND = NormalDist()
 BETTABLE = "draftkings,fanduel,betmgm,betonlineag"
 
@@ -200,6 +201,16 @@ def team_sim(a, b, extra=None):
 
 # ---------------------------------------------------------- FanMatch parsing
 
+# KenPom prints a conference tag after the home team of a league game ("26 Iowa B10").
+KP_CONFS = set("""A10 ACC AE Amer ASun B10 B12 BE BSky BSth BW CAA CUSA Horz Ivy MAAC MAC MEAC MVC MWC NEC OVC
+Pat SB SC SEC Slnd Sum SWAC WAC WCC ind""".split())
+
+
+def _strip_conf(name):
+    w = name.split()
+    return " ".join(w[:-1]) if len(w) > 1 and w[-1] in KP_CONFS else name
+
+
 FM_RE = re.compile(
     r"(?P<ar>\d+|NR)\s+(?P<away>[^\n]+?)\s+(?P<loc>at|vs\.)\s+(?P<hr>\d+|NR)\s+(?P<head>[^\n]+?)\s+"
     r"(?P<s1>\d+)-(?P<s2>\d+)\s+\((?P<p>[\d.]+)%\)\s+\[(?P<tempo>\d+)\]"
@@ -231,9 +242,14 @@ def parse_fanmatch(text):
         if "\t" in head:
             parts = [x.strip() for x in head.split("\t") if x.strip()]
             if len(parts) == 2:
-                home, winner = parts
+                home, winner = _strip_conf(parts[0]), parts[1]
         if home is None:
             w = head.split()
+            for i in range(1, len(w)):                  # single-line row with a tag: "Iowa B10 Iowa"
+                if w[i] in KP_CONFS and (w[:i] == w[i + 1:] or " ".join(w[i + 1:]) == away):
+                    w = w[:i] + w[i + 1:]
+                    head = " ".join(w)
+                    break
             if len(w) % 2 == 0 and w[: len(w) // 2] == w[len(w) // 2:]:
                 home = winner = " ".join(w[: len(w) // 2])
             elif head.endswith(away) and len(head) > len(away):
@@ -292,6 +308,23 @@ def _event_lines(ev):
     return out
 
 
+def _merge_listings(ev, twins):
+    """One event carrying the books of every listing of the same game. The first listing wins a clash."""
+    ev = dict(ev)
+    books = list(ev.get("bookmakers") or [])
+    have, ids = {b["key"] for b in books}, []
+    for o in twins:
+        add = [b for b in (o.get("bookmakers") or []) if b["key"] not in have]
+        if add:
+            books += add
+            have |= {b["key"] for b in add}
+            ids.append(o.get("id"))
+    ev["bookmakers"] = books
+    if ids:
+        ev["merged_ids"] = ids
+    return ev
+
+
 def match_games(games, events, extra=None, threshold=0.8):
     """Pin each KenPom game to one PropLine event. Returns (matched, unmatched)."""
     matched, unmatched = [], []
@@ -315,6 +348,13 @@ def match_games(games, events, extra=None, threshold=0.8):
                 f"{c[2]['away_team']} @ {c[2]['home_team']}" for c in [best] + rivals)))
             continue
         ev, swapped = best[2], best[3]
+        # The same game is sometimes listed twice under two spellings, each with different books.
+        # A twin has the same two teams after normalizing, the same sides and the same tip time.
+        twins = [c[2] for c in cands[1:] if key(c[2]) == key(ev) and c[3] == swapped
+                 and c[2].get("id") != ev.get("id") and c[2].get("commence_time")
+                 and c[2].get("commence_time") == ev.get("commence_time")]
+        if twins:
+            ev = _merge_listings(ev, twins)
         names = {g["away"]: ev["home_team"] if swapped else ev["away_team"],
                  g["home"]: ev["away_team"] if swapped else ev["home_team"]}
         sides = {g["away"]: "home" if swapped else "away", g["home"]: "away" if swapped else "home"}
@@ -387,6 +427,7 @@ def build_board(games, events, books=BETTABLE, kp_weight=0.5, extra=None, played
             edge_pp=None if mk_p is None else 100 * (kp_p - mk_p), work_p=work, mk_spread=mk_sp,
             spread_edge=None if mk_sp is None else kp_margin + mk_sp, prices=prices, best_ml=best_ml,
             best_spread=best_sp, live=bool(ev.get("live")), commence=ev.get("commence_time"), flags=[],
+            merged_ids=ev.get("merged_ids") or [],
         )
         if best_ml and work is not None:
             row["mkt_ev"] = mk_p * dec(best_ml[0]) - 1
@@ -511,6 +552,154 @@ def cmd_slate(a):
         print(f"\nBoard saved to {a.json}")
 
 
+# ----------------------------------------------------------- spreads command
+
+SP_A, SP_B = 0.9, 0.83            # KenPom margin ~ a + b x market margin (fit on 34 games, 6 Dec 2026)
+SP_PER_POINT = 0.036              # probability per point of spread
+SP_MIN_EV, SP_MIN_GAP, SP_KP_LIFT = -0.06, 2.0, 0.02
+
+
+def fit_compression(pairs):
+    """Least squares of KenPom's margin on the market margin. pairs = [(market margin, KenPom margin)]."""
+    n = len(pairs)
+    mx, my = sum(x for x, _ in pairs) / n, sum(y for _, y in pairs) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pairs)
+    if sxx <= 0:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in pairs) / sxx
+    return my - b * mx, b
+
+
+def _sharp_spread(lines, fav_side, sharp="pinnacle"):
+    """(line for KenPom's favorite, no-vig probability for the favorite at that line, source)."""
+    r = lines.get(sharp)
+    if r and "sp" in r:
+        dog = "away" if fav_side == "home" else "home"
+        pf, pd = implied(r["sp"][fav_side][1]), implied(r["sp"][dog][1])
+        return r["sp"][fav_side][0], pf / (pf + pd), sharp
+    pts = [x["sp"][fav_side][0] for x in lines.values() if "sp" in x]
+    if not pts:
+        return None
+    return statistics.median(pts), 0.5, "median of books"
+
+
+def spread_scan(games, events, books=BETTABLE, extra=None, a=SP_A, b=SP_B, sharp="pinnacle"):
+    """Score both sides of every spread at every bettable book against the sharp line.
+
+    Returns (rows, unmatched, pairs). A row is one side at one book. It is a CANDIDATE leg when
+    the book's number is the sharp number or better, market EV is -6% or better, and KenPom's
+    adjusted gap is 2+ points on that side. Movement and availability are not checked here."""
+    books = [x.strip() for x in books.split(",") if x.strip()]
+    matched, unmatched = match_games(games, events, extra)
+    rows, pairs = [], []
+    for g, ev, names, sides in matched:
+        lines = _event_lines(ev)
+        fav_side = sides[g["winner"]]
+        sh = _sharp_spread(lines, fav_side, sharp)
+        if sh is None:
+            continue
+        s_line, nv_fav, src = sh
+        kp_margin = g["sw"] - g["sl"]
+        pairs.append((-s_line, kp_margin))
+        adj = kp_margin - (a + b * -s_line)             # positive: KenPom's favorite. negative: the other side.
+        loser = g["home"] if g["winner"] == g["away"] else g["away"]
+        for team, opp, is_fav in ((g["winner"], loser, True), (loser, g["winner"], False)):
+            side = sides[team]
+            sharp_line = s_line if is_fav else -s_line
+            nv = nv_fav if is_fav else 1 - nv_fav
+            gap = adj if is_fav else -adj
+            for bk in books:
+                r = lines.get(bk)
+                if not r or "sp" not in r:
+                    continue
+                line, price = r["sp"][side]
+                better = line - sharp_line              # points the book's number is better for the bettor
+                fair = min(0.99, max(0.01, nv + SP_PER_POINT * better))
+                ev_ = fair * dec(price) - 1
+                number_ok = better >= -1e-9
+                price_ok = number_ok and ev_ >= SP_MIN_EV - 1e-9
+                kp_ok = gap >= SP_MIN_GAP - 1e-9
+                flags = [] if number_ok else ["WORSE-THAN-SHARP"]
+                if g["neutral"]:
+                    flags.append("NEUTRAL")
+                rows.append(dict(
+                    type="spread", game=f"{g['away']} {'vs' if g['neutral'] else '@'} {g['home']}",
+                    event_id=ev["id"], merged_ids=ev.get("merged_ids") or [], team=team, opponent=opp, side=side,
+                    play=f"{team} {line:+g}", propline_name=names[team], book=bk, line=line, price=price,
+                    prices={bk: price}, sharp_line=sharp_line, sharp_src=src, fair_p=fair, mk_p=fair,
+                    work_p=fair + (SP_KP_LIFT if kp_ok else 0.0), mkt_ev=ev_, adj_gap=gap,
+                    kp_pick=g["winner"], kp_margin=kp_margin if is_fav else -kp_margin,
+                    kp_p=g["p"] if is_fav else 1 - g["p"], number_ok=number_ok, price_ok=price_ok, kp_ok=kp_ok,
+                    candidate=price_ok and kp_ok, live=bool(ev.get("live")), commence=ev.get("commence_time"),
+                    flags=flags))
+    return rows, unmatched, pairs
+
+
+def cmd_spreads(a):
+    text = open(a.fanmatch, encoding="utf-8", errors="replace").read()
+    games, bad = parse_fanmatch(text)
+    events = load_json(a.odds)
+    if isinstance(events, dict):
+        events = [events]
+    extra = {}
+    for al in a.alias or []:
+        k, v = al.split("=", 1)
+        extra[norm_team(k)] = norm_team(v)
+    ca, cb, how = SP_A, SP_B, "starting values"
+    if a.a is not None or a.b is not None:
+        ca, cb, how = (SP_A if a.a is None else a.a), (SP_B if a.b is None else a.b), "given"
+    elif not a.no_refit:
+        _, _, pairs = spread_scan(games, events, a.books, extra)
+        fit = fit_compression(pairs) if len(pairs) >= 30 else None
+        if fit:
+            ca, cb, how = round(fit[0], 2), round(fit[1], 3), f"refit on {len(pairs)} games"
+    rows, unmatched, pairs = spread_scan(games, events, a.books, extra, ca, cb)
+    live = sum(1 for r in rows if r["live"])
+    rows = [r for r in rows if not r["live"] or a.include_live]
+    print(f"NCAAB spread scan  |  KenPom games parsed: {len(games)}  with a sharp line: {len(pairs)}  "
+          f"unmatched: {len(unmatched)}  |  adjusted gap = KenPom margin - ({ca:g} + {cb:g} x market margin), {how}")
+    best = {}
+    for r in rows:
+        k = (r["game"], r["team"])
+        if k not in best or (r["price_ok"], r["mkt_ev"]) > (best[k]["price_ok"], best[k]["mkt_ev"]):
+            best[k] = r
+    show = [r for r in best.values() if a.all or r["kp_ok"]]
+    show.sort(key=lambda r: (not r["candidate"], -r["adj_gap"]))
+    hdr = f"{'Game':36} {'Side':26} {'Tip ET':>8} {'Book':10} {'Price':>6} {'Sharp':>7} {'Fair':>5} {'MktEV':>6} " \
+          f"{'AdjGap':>6} {'KP':>4}  Leg?"
+    print(hdr)
+    print("-" * len(hdr))
+    for r in show:
+        why = "CANDIDATE" if r["candidate"] else ("no: " + ", ".join(
+            x for x, bad_ in (("number worse than sharp", not r["number_ok"]),
+                              ("market EV under -6%", r["number_ok"] and not r["price_ok"]),
+                              ("adjusted gap under 2", not r["kp_ok"])) if bad_))
+        print(f"{r['game'][:36]:36} {r['play'][:26]:26} {et_time(r['commence'])[1]:>8} {r['book'][:10]:10} "
+              f"{fmt_am(r['price']):>6} {r['sharp_line']:>+7g} {pct(r['fair_p'], 0):>5} {100 * r['mkt_ev']:>+5.1f}% "
+              f"{r['adj_gap']:>+6.1f} {pct(r['kp_p'], 0):>4}  {why}"
+              + (f"  [sharp: {r['sharp_src']}]" if r["sharp_src"] != "pinnacle" else "")
+              + (f"  [also listed as {','.join(str(x) for x in r['merged_ids'])}]" if r["merged_ids"] else ""))
+    if not show:
+        print("(no side has an adjusted gap of 2 or more)")
+    print(f"\nEach row is the side's best book. Listed: sides with an adjusted gap of 2+ (log every one of them)"
+          + (", plus every other side" if a.all else "") + ". CANDIDATE = sharp number or better, market EV "
+          "-6% or better, adjusted gap 2+. Movement at the sharp book and availability are NOT checked here. "
+          "A candidate is a FAIR leg, not an edge.")
+    if live and not a.include_live:
+        print(f"{live} rows from games already in progress are hidden.")
+    if unmatched:
+        print("\nUNMATCHED (not guessed - resolve by hand or pass --alias 'KenPom name=PropLine name'):")
+        for g, why in unmatched:
+            print(f"  {g['away']} {'vs' if g['neutral'] else '@'} {g['home']}: {why}")
+    if bad:
+        print("\nUNPARSED FanMatch lines:")
+        for x in bad:
+            print("  " + x)
+    if a.json:
+        json.dump(rows, open(a.json, "w"), indent=1, default=str)
+        print(f"\nSpread scan saved to {a.json}  (pass it to: build --spreads {a.json})")
+
+
 # ------------------------------------------------------------- build command
 
 
@@ -519,30 +708,55 @@ def _hhmm(s):
     return int(h) * 60 + int(m)
 
 
+def _leg_ok(r, min_prob, kp_floor, spread_mode):
+    """Is this row a leg under the rules asked for? Moneylines and spreads each keep their own bar."""
+    if r.get("type") == "spread":
+        if spread_mode == "all":
+            return r.get("work_p") is not None
+        if spread_mode == "price":
+            return bool(r.get("price_ok"))
+        return spread_mode == "rules" and bool(r.get("candidate"))
+    if r.get("work_p") is None or r.get("mk_p") is None or r["work_p"] < min_prob:
+        return False
+    if kp_floor and not (r.get("play") == r.get("kp_pick") and (r.get("kp_p") or 0) >= kp_floor - 1e-9):
+        return False
+    return True
+
+
 def find_slips(rows, books, min_legs, max_legs, min_prob, min_odds, boost, stake, bonus, top, overlap,
-               max_candidates=28, worst_leg=-400):
-    """Every qualifying single-book slip, best chance to cash first. Returns a list of dicts."""
-    cands = [r for r in rows if r.get("work_p") is not None and r["work_p"] >= min_prob]
-    cands.sort(key=lambda r: -r["work_p"])
-    cands = cands[:max_candidates]
+               max_candidates=40, worst_leg=-400, kp_floor=0.0, spread_mode="rules", rank="work",
+               need_edge=False):
+    """Every qualifying single-book slip from one pool of moneyline and spread legs.
+
+    Best chance to cash first: at working probabilities (rank='work') or at the market's (rank='market').
+    A slip never uses a game twice. Returns a list of dicts."""
+    cands = [r for r in rows if _leg_ok(r, min_prob, kp_floor, spread_mode)]
     priced_books = {b for r in rows for b in (r.get("prices") or {})}
     if any(b in priced_books for b in books):          # reference pricing only when no carried book was asked for
         books = [b for b in books if b in priced_books]
     need = dec(parse_american(min_odds)) if min_odds else None
+    pk = "mk_p" if rank == "market" else "work_p"
     out = []
     import itertools
     for b in books:
         ref = b not in priced_books                     # a book PropLine does not carry: use best-of prices
         legs_b = []
         for r in cands:
-            if ref:
+            if r.get("type") == "spread":
+                pr = None if ref else (r.get("prices") or {}).get(b)   # a spread's number differs by book
+            elif ref:
                 pr = r["best_ml"][0] if r.get("best_ml") else None
             else:
                 pr = (r.get("prices") or {}).get(b)
-            if pr is not None and pr >= worst_leg:
+            if pr is not None and pr >= worst_leg:      # price floor first, so chalk cannot crowd the pool out
                 legs_b.append((r, pr))
+        legs_b.sort(key=lambda x: -x[0][pk])
+        legs_b = legs_b[:max_candidates]
         for n in range(min_legs, max_legs + 1):
-            for combo in itertools.combinations(legs_b, n):
+            pool_n = legs_b if n <= 3 else legs_b[:45]
+            for combo in itertools.combinations(pool_n, n):
+                if len({r["game"] for r, _ in combo}) < n:
+                    continue
                 d = math.prod(dec(pr) for _, pr in combo)
                 if need and d < need - 1e-9:
                     continue
@@ -551,9 +765,14 @@ def find_slips(rows, books, min_legs, max_legs, min_prob, min_odds, boost, stake
                 profit = stake * (d - 1) * (1 + boost)
                 ev = cash * profit if bonus else cash * profit - (1 - cash) * stake
                 mev = mcash * profit if bonus else mcash * profit - (1 - mcash) * stake
+                if need_edge and mev < 0:
+                    continue
                 out.append(dict(book=b, ref=ref, legs=combo, dec=d, cash=cash, profit=profit, ev=ev, mcash=mcash, mev=mev,
                                 breakeven=None if bonus else stake / (stake + profit)))
-    out.sort(key=lambda s: (-s["cash"], -s["ev"]))
+    if rank == "market":
+        out.sort(key=lambda s: (-s["mcash"], -s["mev"]))
+    else:
+        out.sort(key=lambda s: (-s["cash"], -s["ev"]))
     picked, used = [], set()
     for s in out:
         games = {r["game"] for r, _ in s["legs"]}
@@ -564,6 +783,29 @@ def find_slips(rows, books, min_legs, max_legs, min_prob, min_odds, boost, stake
         if len(picked) >= top:
             break
     return picked
+
+
+def broken_rules(s, min_prob, kp_floor, max_legs, worst_leg):
+    """The rules a slip breaks, as short phrases. Empty means it is inside the rules."""
+    out = []
+    for r, pr in s["legs"]:
+        if r.get("type") == "spread":
+            if not r.get("number_ok"):
+                out.append(f"{r['play']}: number worse than the sharp book's")
+            elif not r.get("price_ok"):
+                out.append(f"{r['play']}: market EV under -6%")
+            if not r.get("kp_ok"):
+                out.append(f"{r['play']}: adjusted gap under 2")
+            continue
+        if pr < worst_leg:
+            out.append(f"{r['play']} ML: priced worse than {fmt_am(worst_leg)}")
+        if r["work_p"] < min_prob:
+            out.append(f"{r['play']} ML: under the {min_prob:.0%} leg bar")
+        if kp_floor and not (r.get("play") == r.get("kp_pick") and (r.get("kp_p") or 0) >= kp_floor - 1e-9):
+            out.append(f"{r['play']} ML: under the {kp_floor:.0%} KenPom floor")
+    if len(s["legs"]) > max_legs:
+        out.append(f"{len(s['legs'])} legs")
+    return out
 
 
 def print_slip(i, s, label, stake, boost, bonus, why=""):
@@ -581,6 +823,12 @@ def print_slip(i, s, label, stake, boost, bonus, why=""):
     if why:
         print(f"    {why}")
     for r, pr in s["legs"]:
+        if r.get("type") == "spread":
+            print(f"    {r['play'][:22]:22} SP {fmt_am(pr):>5}  work {pct(r['work_p'], 0):>4}  fair {pct(r['mk_p'], 0):>4}  "
+                  f"sharp {r['sharp_line']:+g} ({r['sharp_src']})  mkt EV {100 * r['mkt_ev']:+.1f}%  "
+                  f"adj gap {r['adj_gap']:+.1f}  {et_time(r['commence'])[1]:>8} ET  "
+                  f"[event {r['event_id']}] {','.join(r['flags'])}")
+            continue
         print(f"    {r['play'][:22]:22} ML {fmt_am(pr):>5}  work {pct(r['work_p'], 0):>4}  mkt {pct(r['mk_p'], 0):>4}  "
               f"KenPom {pct(r['kp_p'], 0):>4}  {et_time(r['commence'])[1]:>8} ET  "
               f"[event {r['event_id']}] {','.join(r['flags'])}")
@@ -588,6 +836,8 @@ def print_slip(i, s, label, stake, boost, bonus, why=""):
 
 def cmd_build(a):
     rows = json.load(open(a.board))
+    if a.spreads:
+        rows = rows + json.load(open(a.spreads))
     books = [b.strip() for b in a.books.split(",") if b.strip()]
     lo = _hhmm(a.tip_from) if a.tip_from else None
     hi = _hhmm(a.tip_to) if a.tip_to else None
@@ -613,43 +863,64 @@ def cmd_build(a):
         a.min_prob = 0.55 if relaxed else 0.60
     if a.max_legs is None:
         a.max_legs = 4 if relaxed else 3
-    print(f"Slip builder  |  {len(pool)} games in the window  |  books: {','.join(books)}  |  "
-          f"legs {a.min_legs}-{a.max_legs}  |  leg bar {a.min_prob:.0%}"
+    a.max_legs = max(a.max_legs, a.min_legs)
+    n_games = len({r["game"] for r in pool})
+    n_sp = len({(r["game"], r["team"]) for r in pool if r.get("type") == "spread" and r.get("candidate")
+                and any(b in (r.get("prices") or {}) for b in books)})
+    print(f"Slip builder  |  {n_games} games in the window  |  books: {','.join(books)}  |  "
+          f"legs {a.min_legs}-{a.max_legs}  |  moneyline bar {a.min_prob:.0%}, KenPom floor {a.kp_floor:.0%}  |  "
+          + (f"spread candidates at these books: {n_sp}" if a.spreads else "no --spreads file, so moneyline legs only")
           + (f"  |  minimum {a.min_odds}" if a.min_odds else "") + (f"  |  boost {a.boost:g}%" if a.boost else "")
           + ("  |  bonus bet" if a.bonus else ""))
-    n = 0
+    rules = dict(worst_leg=a.worst_leg, kp_floor=a.kp_floor)
+    n, first = 0, None
     if not a.override_only:
         slips = find_slips(pool, books, a.min_legs, a.max_legs, a.min_prob, a.min_odds, boost, a.stake, a.bonus,
-                           a.top, a.allow_overlap, worst_leg=a.worst_leg)
+                           a.top, a.allow_overlap, **rules)
         for s in slips:
             n += 1
+            first = first or s
             print_slip(n, s, "BONUS" if a.bonus else ("EDGE" if s["mev"] >= 0 else "FAIR"), a.stake, boost, a.bonus)
     if n == 0:
         if not a.override_only:
             print("\nNo slip inside the rules meets this promo. Two options follow.")
         if promo and not a.override_only:
-            alt = find_slips(pool, books, 2, 3, a.min_prob, "+100", 0.0, a.stake, False, 1, True, worst_leg=a.worst_leg)
+            alt = find_slips(pool, books, 2, 3, a.min_prob, "+100", 0.0, a.stake, False, 1, True, **rules)
             for s in alt:
                 n += 1
                 print_slip(n, s, "EDGE" if s["mev"] >= 0 else "FAIR", a.stake, 0.0, False,
                            "Best slip inside the rules, without the promo.")
         ov = find_slips(pool, books, a.min_legs, max(a.max_legs, 4), 0.45, a.min_odds, boost,
-                        a.stake, a.bonus, 1, True, worst_leg=a.worst_leg)
+                        a.stake, a.bonus, 1, True, worst_leg=a.worst_leg, kp_floor=0.0, spread_mode="price")
         for s in ov:
             n += 1
-            broken = []
-            weak = [r["play"] for r, _ in s["legs"] if r["work_p"] < a.min_prob]
-            if weak:
-                broken.append("leg under the bar: " + ", ".join(weak))
-            if len(s["legs"]) > a.max_legs:
-                broken.append(f"{len(s['legs'])} legs")
+            broken = broken_rules(s, a.min_prob, a.kp_floor, a.max_legs, a.worst_leg)
             print_slip(n, s, "OVERRIDE", a.stake, boost, a.bonus,
                        "Meets the promo by breaking a rule (" + "; ".join(broken or ["relaxed search"]) + "). "
                        "Only if Dustin asks for it.")
     if n == 0:
         print("\nNothing can be built from this window. Widen the tip window or add books.")
+    if a.boost and not a.bonus and not a.override_only:
+        # Boost comparison: the likeliest slip on the whole board that still clears break-even at market prices.
+        top_n = max(a.min_legs, min(a.max_legs, 3))
+        comp = find_slips(pool, books, a.min_legs, top_n, 0.0, a.min_odds, boost, a.stake, False, 1, True,
+                          max_candidates=120, worst_leg=-10 ** 9, kp_floor=0.0, spread_mode="price", rank="market",
+                          need_edge=True)
+        print("\nBOOST COMPARISON  |  the highest chance to cash at market probabilities that still clears "
+              f"break-even with the boost, whatever its label  |  whole board, {a.min_legs}-{top_n} legs")
+        sig = lambda s: (s["book"], frozenset((r["play"], r.get("type", "ml")) for r, _ in s["legs"]))
+        if not comp:
+            print("    No slip on this board clears break-even at market probabilities with this boost.")
+        elif first is not None and sig(comp[0]) == sig(first):
+            print("    It is slip #1 above.")
+        else:
+            broken = broken_rules(comp[0], a.min_prob, a.kp_floor, a.max_legs, a.worst_leg)
+            print_slip(n + 1, comp[0], "OVERRIDE" if broken else "EDGE", a.stake, boost, False,
+                       ("Breaks: " + "; ".join(broken) + "." if broken else "Inside the rules.")
+                       + " Shown so the choice between a higher chance to cash and a higher payout is visible.")
     print("\nEDGE = clears break-even at the market's own probabilities, so it does not depend on KenPom being "
-          "right. FAIR = a sound slip at a fair price, no edge. OVERRIDE = breaks a rule to meet the promo. "
+          "right. FAIR = a sound slip at a fair price, no edge. OVERRIDE = breaks a rule. "
+          "Moneyline and spread legs share one pool; each is held to its own bar. "
           "Chance to cash treats legs as independent. "
           "Flags to act on before recommending: B2B, SITE?, NEUTRAL, KP-, KP-VS-MKT. Movement and "
           "availability are not checked here.")
@@ -1187,6 +1458,58 @@ def cmd_selftest(_):
     kk, nn, ii, ee = rung_estimate([16, 12, 6, 12], 11, -118, 0.517)
     check("opp rule: capped estimate is market + 2 pts (51.7% -> 53.7%)",
           abs(min(ee, market_q(-118, 0.517) + 0.02) - 0.537) < 1e-9 and ee > 0.60)
+    gt, badt = parse_fanmatch("24 Indiana at\n26 Iowa B10\tIowa 73-70 (61%) [63]\t7:00 PM\n"
+                              "199 Houston Christian at 284 SE Louisiana Slnd Houston Christian 72-70 (56%) [67] 7:00 PM\n")
+    check("FanMatch: conference tag after the home team is dropped", not badt and len(gt) == 2
+          and gt[0]["home"] == "Iowa" and gt[0]["winner"] == "Iowa" and gt[1]["home"] == "SE Louisiana"
+          and gt[1]["winner"] == "Houston Christian")
+
+    def sp_ev(eid, home, away, books):
+        return dict(id=eid, home_team=home, away_team=away, live=False, commence_time="2026-12-08T00:00:00Z",
+                    bookmakers=[dict(key=k, markets=[dict(key="spreads", line_type="main", outcomes=[
+                        dict(name=home, price=hp, point=hl, side="home"),
+                        dict(name=away, price=ap, point=-hl, side="away")])]) for k, (hl, hp, ap) in books.items()])
+    e1 = sp_ev("10", "Alpha", "Beta", dict(pinnacle=(-18, -108, -108), fanduel=(-18.5, -110, -110),
+                                           draftkings=(-18, -110, -110)))
+    e1b = sp_ev("11", "Alpha Bulldogs", "Beta Tigers", dict(betmgm=(-17.5, -120, 100)))
+    e2 = sp_ev("12", "Gamma", "Delta", dict(pinnacle=(-26, -109, -109), fanduel=(-25.5, -118, -104),
+                                            betmgm=(-26.5, -110, -110)))
+    gs = [dict(away="Beta", home="Alpha", winner="Alpha", sw=80, sl=60, p=0.96, neutral=False, tempo=68),
+          dict(away="Delta", home="Gamma", winner="Gamma", sw=81, sl=62, p=0.95, neutral=False, tempo=67)]
+    srows, sun, spairs = spread_scan(gs, [e1, e1b, e2], "fanduel,draftkings,betmgm")
+    pick = lambda team, bk: [x for x in srows if x["team"] == team and x["book"] == bk][0]
+    check("spreads: a number half a point worse than the sharp book fails at any price",
+          not sun and not pick("Alpha", "fanduel")["number_ok"] and not pick("Alpha", "fanduel")["candidate"]
+          and abs(pick("Alpha", "fanduel")["mkt_ev"] - (0.482 * dec(-110) - 1)) < 1e-9)
+    check("spreads: the sharp number at -110 is a candidate (EV -4.5%, adjusted gap +4.2)",
+          pick("Alpha", "draftkings")["candidate"] and abs(pick("Alpha", "draftkings")["mkt_ev"] + 0.0455) < 1e-3
+          and abs(pick("Alpha", "draftkings")["adj_gap"] - 4.16) < 1e-9
+          and abs(pick("Alpha", "draftkings")["work_p"] - 0.52) < 1e-9)
+    check("spreads: a second listing of the same game adds its books (half a point better passes at -120)",
+          pick("Alpha", "betmgm")["candidate"] and pick("Alpha", "betmgm")["merged_ids"] == ["11"]
+          and abs(pick("Alpha", "betmgm")["fair_p"] - 0.518) < 1e-9)
+    check("spreads: underdog side - +25.5 against a sharp +26 fails, +26.5 passes (adjusted gap +3.5)",
+          not pick("Delta", "fanduel")["candidate"] and pick("Delta", "betmgm")["candidate"]
+          and abs(pick("Delta", "betmgm")["adj_gap"] - 3.48) < 1e-9 and not pick("Gamma", "betmgm")["kp_ok"])
+    fa, fb = fit_compression([(m, 0.9 + 0.83 * m) for m in range(1, 31)])
+    check("spreads: compression refit recovers 0.9 and 0.83", abs(fa - 0.9) < 1e-9 and abs(fb - 0.83) < 1e-9)
+    ml = lambda game, play, kp, mk, pr: dict(game=game, event_id=game, play=play, kp_pick=play, kp_p=kp, mk_p=mk,
+                                             work_p=mk + 0.02, prices={"betmgm": pr}, best_ml=[pr, "betmgm"],
+                                             commence="2026-12-08T00:00:00Z", flags=[])
+    pool = json.loads(json.dumps(srows, default=str)) + [ml("Eta @ Zeta", "Zeta", 0.74, 0.70, -250),
+                                                         ml("Iota @ Theta", "Theta", 0.69, 0.68, -230),
+                                                         ml("Beta @ Alpha", "Alpha", 0.96, 0.95, -2000)]
+    mix = find_slips(pool, ["betmgm"], 3, 3, 0.60, None, 0.0, 5.0, False, 1, True, kp_floor=0.70)
+    check("build: one pool - a moneyline leg and two spread legs from three games make one slip",
+          len(mix) == 1 and sorted(x.get("type", "ml") for x, _ in mix[0]["legs"]) == ["ml", "spread", "spread"]
+          and {x["play"] for x, _ in mix[0]["legs"]} == {"Zeta", "Alpha -17.5", "Delta +26.5"})
+    check("build: the 70% KenPom floor keeps a 69% moneyline out, and no game is used twice",
+          not find_slips(pool, ["betmgm"], 4, 4, 0.60, None, 0.0, 5.0, False, 1, True, kp_floor=0.70)
+          and len(find_slips(pool, ["betmgm"], 4, 4, 0.60, None, 0.0, 5.0, False, 1, True)) == 1
+          and not find_slips(pool, ["betmgm"], 5, 5, 0.60, None, 0.0, 5.0, False, 1, True, worst_leg=-10 ** 9))
+    ovr = find_slips(pool, ["betmgm"], 4, 4, 0.60, None, 0.0, 5.0, False, 1, True)[0]
+    check("build: broken rules are named", broken_rules(ovr, 0.60, 0.70, 3, -400)
+          == ["Theta ML: under the 70% KenPom floor", "4 legs"])
     r = price_parlay([(-115, .6, ""), (-230, .7, ""), (-275, .7, "")], book=230, boost=0.3, stake=5)
     check("parlay: tax 9.8%, boosted profit $14.95", abs(r["book_tax"] - 0.098) < 0.002 and abs(r["profit"] - 14.95) < 0.01)
     print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
@@ -1215,6 +1538,9 @@ def main():
 
     bd = sub.add_parser("build", help="best slips from a saved edge board, labeled EDGE / FAIR / OVERRIDE")
     bd.add_argument("--board", required=True, help="JSON saved by: slate --json board.json")
+    bd.add_argument("--spreads", help="JSON saved by: spreads --json spreads.json; adds spread legs to the pool")
+    bd.add_argument("--kp-floor", type=float, default=0.70,
+                    help="moneyline legs must be KenPom's favorite at this win probability or more (default 0.70)")
     bd.add_argument("--books", default=BETTABLE, help="books to build at; a book PropLine lacks uses reference prices")
     bd.add_argument("--min-legs", type=int, default=2)
     bd.add_argument("--max-legs", type=int, default=None, help="default 3, or 4 for a boost or bonus bet with a minimum")
@@ -1232,6 +1558,19 @@ def main():
     bd.add_argument("--allow-overlap", action="store_true", help="let slips share a game")
     bd.add_argument("--override-only", action="store_true", help="show only the rule-breaking option")
     bd.set_defaults(fn=cmd_build)
+
+    sp = sub.add_parser("spreads", help="spread scan: every side scored against the sharp line and KenPom's adjusted gap")
+    sp.add_argument("--fanmatch", required=True, help="text of kenpom.com/fanmatch.php saved to a file")
+    sp.add_argument("--odds", required=True, help="saved propline_get_odds result for basketball_ncaab (h2h,spreads)")
+    sp.add_argument("--books", default=BETTABLE, help="books whose spreads are scored")
+    sp.add_argument("--alias", action="append", help="'KenPom name=PropLine name' (repeatable)")
+    sp.add_argument("--a", type=float, default=None, help="compression intercept; given values are used as they are")
+    sp.add_argument("--b", type=float, default=None, help="compression slope")
+    sp.add_argument("--no-refit", action="store_true", help="keep 0.9 and 0.83 even with 30+ games")
+    sp.add_argument("--all", action="store_true", help="list every side, not only adjusted gaps of 2+")
+    sp.add_argument("--include-live", action="store_true")
+    sp.add_argument("--json", help="save every row (both sides, every book) for: build --spreads")
+    sp.set_defaults(fn=cmd_spreads)
 
     l = sub.add_parser("ladder", help="overs-only alt-line board for one game")
     l.add_argument("--odds", required=True, help="saved propline_get_odds result for ONE event (player markets)")
@@ -1291,7 +1630,7 @@ def main():
     # A value such as "-155:0.61:NKU" starts with a dash, and argparse would read it as an option.
     # Join each of these flags to its value so any odds or line is accepted as written.
     joined = {"--leg", "--book", "--min-odds", "--closing", "--legs", "--spread", "--hist", "--alias", "--ticket",
-              "--exclude", "--worst-leg"}
+              "--exclude", "--worst-leg", "--a", "--b"}
     argv, raw, i = [], sys.argv[1:], 0
     while i < len(raw):
         if raw[i] in joined and i + 1 < len(raw):

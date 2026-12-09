@@ -14,6 +14,10 @@ One file, standard library only. Subcommands:
   audit     ledger -> record, ROI, calibration, CLV, leaks
   selftest  run the built-in checks
 
+spreads and build take --movement: saved PropLine event-movement files. With them the engine applies the
+line-movement rule itself, at the sharp book: a spread leg fails at 1 point against it since open, a
+moneyline leg at 4 points of win probability (2 while the ledger marks moneyline legs LEAK).
+
 Every matcher is fail-closed: anything it cannot pin to exactly one thing is
 listed as UNMATCHED instead of being guessed.
 """
@@ -28,7 +32,7 @@ import statistics
 import sys
 from statistics import NormalDist
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 ND = NormalDist()
 BETTABLE = "draftkings,fanduel,betmgm,betonlineag"
 
@@ -552,6 +556,162 @@ def cmd_slate(a):
         print(f"\nBoard saved to {a.json}")
 
 
+# ------------------------------------------------------------------ movement
+
+MOVE_SP_LIMIT = 1.0               # points against the side at the sharp book since its open
+MOVE_ML_LIMIT = 4.0               # points of win probability against the side (its own price, open to now)
+MOVE_ML_LEAK = 2.0                # the moneyline limit while the ledger audit marks moneyline legs LEAK
+
+
+def _mv_sides(outs, ev):
+    """Pin a two-outcome movement market to home/away. Books spell teams loosely ("Wisc Milwaukee"),
+    so one clean name match fixes the other outcome by elimination. No clean match: None, never a guess."""
+    if len(outs) != 2:
+        return None
+    s = [_side_of(o, ev) for o in outs]
+    if s[0] == s[1]:
+        return None
+    if s[0] is None:
+        s[0] = "away" if s[1] == "home" else "home"
+    if s[1] is None:
+        s[1] = "away" if s[0] == "home" else "home"
+    return dict(zip(s, outs))
+
+
+def parse_movement(objs, sharp="pinnacle"):
+    """Saved propline_get_event_movement results -> {event id: record}.
+
+    A record holds the sharp book's main moneyline and main spread, open and latest, by side:
+    {"ml": {side: (open price, latest price)}, "sp": {side: (open point, latest point)}, "steam": {...}}.
+    A market the sharp book does not post, or whose sides cannot be pinned, is simply absent.
+    steam holds, per market and side, PropLine's strongest cross-book move: (shift, books moved, books quoting)."""
+    out = {}
+    for ev in objs:
+        if not isinstance(ev, dict) or "id" not in ev or "home_team" not in ev:
+            continue
+        rec = {"steam": {"sp": {}, "ml": {}}}
+        for s in ev.get("steam") or []:
+            if s.get("period") or s.get("market") not in ("spreads", "h2h"):
+                continue
+            sd = _side_of({"name": s.get("name")}, ev)
+            if sd is None:
+                continue
+            if s["market"] == "spreads":
+                k, shift = "sp", s.get("consensus_point_shift") or 0
+            else:
+                k, shift = "ml", -100 * (s.get("avg_prob_shift") or 0)     # positive = against the side
+            cur = rec["steam"][k].get(sd)
+            if shift and (cur is None or (s.get("books_moved") or 0) > cur[1]):
+                rec["steam"][k][sd] = (shift, s.get("books_moved") or 0, s.get("books_quoting") or 0)
+        for b in ev.get("bookmakers") or []:
+            if b.get("key") != sharp:
+                continue
+            mk = [m for m in b.get("markets") or [] if not m.get("period")]
+            sps = [m for m in mk if m.get("key") == "spreads"]
+            main = [m for m in sps if m.get("line_type") == "main" or (
+                m.get("line_type") is None and (m.get("description") or "").strip().lower() in ("spread", "point spread", ""))]
+            if not main and len(sps) == 1:
+                main = sps
+            for m in main[:1]:
+                by = _mv_sides(m.get("outcomes") or [], ev)
+                if by and all(by[k].get("open_point") is not None and by[k].get("latest_point") is not None for k in by):
+                    rec["sp"] = {k: (by[k]["open_point"], by[k]["latest_point"]) for k in by}
+            for m in mk:
+                if m.get("key") == "h2h" and "ml" not in rec:
+                    by = _mv_sides(m.get("outcomes") or [], ev)
+                    if by and all(by[k].get("open_price") is not None and by[k].get("latest_price") is not None for k in by):
+                        rec["ml"] = {k: (by[k]["open_price"], by[k]["latest_price"]) for k in by}
+        out[str(ev["id"])] = rec
+    return out
+
+
+def load_movement(paths, sharp="pinnacle"):
+    """Files or folders of saved movement results. One event per file, or a list of events."""
+    objs = []
+    for p in paths:
+        if not os.path.exists(p):
+            sys.exit(f"ERROR: movement path not found: {p}")
+        folder = os.path.isdir(p)
+        for f in (sorted(os.path.join(p, x) for x in os.listdir(p)) if folder else [p]):
+            if folder and os.path.isdir(f):
+                continue
+            try:
+                d = load_json(f)
+            except (SystemExit, ValueError):
+                if folder:
+                    continue                            # a stray file in the folder is not an error
+                raise
+            objs += d if isinstance(d, list) else [d]
+    return parse_movement(objs, sharp)
+
+
+def annotate_movement(rows, mv, ml_limit=MOVE_ML_LIMIT, waived=()):
+    """Stamp every row with how far the sharp line has moved against it since open.
+
+    move_ok is True (inside the limit), False (moved against by the limit or more) or None (no sharp
+    movement on file for that game and market). A spread leg is judged in points. A moneyline leg is
+    judged in points of win probability from the side's own price, or on the sharp spread when the
+    sharp book posts no moneyline. A team named in `waived` has a known reason for its move."""
+    waived = [w.strip().lower() for w in waived if w and w.strip()]
+    for r in rows:
+        rec = None
+        for i in [r.get("event_id")] + list(r.get("merged_ids") or []):
+            rec = mv.get(str(i))
+            if rec:
+                break
+        side, against, unit, opened = r.get("side"), None, None, None
+        if rec and side in ("home", "away"):
+            if r.get("type") != "spread" and "ml" in rec:
+                o, l = rec["ml"][side]
+                against, unit, opened = 100 * (implied(o) - implied(l)), "wp", o
+            elif "sp" in rec:
+                o, l = rec["sp"][side]
+                against, unit, opened = l - o, "pts", o
+        r["move_against"], r["move_unit"], r["move_open"] = against, unit, opened
+        st = ((rec or {}).get("steam") or {}).get("sp" if r.get("type") == "spread" else "ml", {}).get(side)
+        r["move_steam"] = None
+        if st and st[1] >= 3 and st[0] >= (0.5 if r.get("type") == "spread" else 1.0):
+            # three or more books moved the same way, against the side: half a point or more, or a point of win probability
+            r["move_steam"] = (f"STEAM against: {st[1]} of {st[2]} books moved "
+                               + (f"the number {st[0]:.1f} pts" if r.get("type") == "spread"
+                                  else f"the price {st[0]:.1f} pts of win prob"))
+        r["move_waived"] = False
+        if against is None:
+            r["move_ok"] = None
+            continue
+        r["move_limit"] = MOVE_SP_LIMIT if unit == "pts" else ml_limit
+        r["move_ok"] = against < r["move_limit"] - 1e-9
+        name = (r.get("team") or r.get("play") or "").lower()
+        if not r["move_ok"] and any(w in name for w in waived):
+            r["move_ok"], r["move_waived"] = True, True
+    return rows
+
+
+def move_text(r):
+    """One phrase for a card: what the sharp line has done since open."""
+    if "move_ok" not in r:
+        return ""
+    if r.get("move_against") is None:
+        return "move: no sharp data on file"
+    a, u = r["move_against"], ("pts" if r["move_unit"] == "pts" else "pts of win prob")
+    s = "move: none" if abs(a) < 0.05 else f"move: {abs(a):.1f} {u} {'AGAINST' if a > 0 else 'toward'}"
+    return s + (" (waived, known reason)" if r.get("move_waived") else "") + (" | " + r["move_steam"] if r.get("move_steam") else "")
+
+
+def _leg_name(r):
+    return r["play"] + ("" if r.get("type") == "spread" else " ML")
+
+
+def market_verdict(v, min_sample=10):
+    """(wins, hit rate, average break-even, verdict) for one market's settled legs."""
+    w = sum(1 for r in v if r["leg_result"] == "W")
+    hit = w / len(v)
+    be = statistics.mean(implied(parse_american(r["leg_odds"])) for r in v)
+    verdict = "small sample" if len(v) < min_sample else (
+        "LEAK - restrict" if hit < be - 0.05 else "EDGE - lean in" if hit > be + 0.05 else "in line")
+    return w, hit, be, verdict
+
+
 # ----------------------------------------------------------- spreads command
 
 SP_A, SP_B = 0.9, 0.83            # KenPom margin ~ a + b x market margin (fit on 34 games, 6 Dec 2026)
@@ -656,6 +816,12 @@ def cmd_spreads(a):
     rows, unmatched, pairs = spread_scan(games, events, a.books, extra, ca, cb)
     live = sum(1 for r in rows if r["live"])
     rows = [r for r in rows if not r["live"] or a.include_live]
+    if a.movement:
+        annotate_movement(rows, load_movement(a.movement), MOVE_ML_LIMIT, (a.move_ok or "").split(","))
+        for r in rows:
+            if r["move_ok"] is False:
+                r["candidate"] = False
+                r["flags"].append("MOVE-AGAINST")
     print(f"NCAAB spread scan  |  KenPom games parsed: {len(games)}  with a sharp line: {len(pairs)}  "
           f"unmatched: {len(unmatched)}  |  adjusted gap = KenPom margin - ({ca:g} + {cb:g} x market margin), {how}")
     best = {}
@@ -670,21 +836,28 @@ def cmd_spreads(a):
     print(hdr)
     print("-" * len(hdr))
     for r in show:
-        why = "CANDIDATE" if r["candidate"] else ("no: " + ", ".join(
+        why = ("CANDIDATE" + (" (movement not checked)" if "move_ok" in r and r["move_ok"] is None else "")
+               ) if r["candidate"] else ("no: " + ", ".join(
             x for x, bad_ in (("number worse than sharp", not r["number_ok"]),
                               ("market EV under -6%", r["number_ok"] and not r["price_ok"]),
-                              ("adjusted gap under 2", not r["kp_ok"])) if bad_))
+                              ("adjusted gap under 2", not r["kp_ok"]),
+                              ("line moved against at the sharp book", r.get("move_ok") is False)) if bad_))
         print(f"{r['game'][:36]:36} {r['play'][:26]:26} {et_time(r['commence'])[1]:>8} {r['book'][:10]:10} "
               f"{fmt_am(r['price']):>6} {r['sharp_line']:>+7g} {pct(r['fair_p'], 0):>5} {100 * r['mkt_ev']:>+5.1f}% "
               f"{r['adj_gap']:>+6.1f} {pct(r['kp_p'], 0):>4}  {why}"
               + (f"  [sharp: {r['sharp_src']}]" if r["sharp_src"] != "pinnacle" else "")
-              + (f"  [also listed as {','.join(str(x) for x in r['merged_ids'])}]" if r["merged_ids"] else ""))
+              + (f"  [also listed as {','.join(str(x) for x in r['merged_ids'])}]" if r["merged_ids"] else "")
+              + ("  [" + move_text(r) + "]" if "move_ok" in r else ""))
     if not show:
         print("(no side has an adjusted gap of 2 or more)")
     print(f"\nEach row is the side's best book. Listed: sides with an adjusted gap of 2+ (log every one of them)"
           + (", plus every other side" if a.all else "") + ". CANDIDATE = sharp number or better, market EV "
-          "-6% or better, adjusted gap 2+. Movement at the sharp book and availability are NOT checked here. "
-          "A candidate is a FAIR leg, not an edge.")
+          "-6% or better, adjusted gap 2+. "
+          + ("A side whose sharp line has moved 1 point or more against it since open is not a candidate. "
+             "A side with no sharp movement on file is marked: pull its movement before using it. "
+             "Availability is NOT checked here. " if a.movement else
+             "Movement at the sharp book and availability are NOT checked here (pass --movement to check movement). ")
+          + "A candidate is a FAIR leg, not an edge.")
     if live and not a.include_live:
         print(f"{live} rows from games already in progress are hidden.")
     if unmatched:
@@ -708,8 +881,13 @@ def _hhmm(s):
     return int(h) * 60 + int(m)
 
 
-def _leg_ok(r, min_prob, kp_floor, spread_mode):
-    """Is this row a leg under the rules asked for? Moneylines and spreads each keep their own bar."""
+def _leg_ok(r, min_prob, kp_floor, spread_mode, move="off"):
+    """Is this row a leg under the rules asked for? Moneylines and spreads each keep their own bar.
+
+    move: 'off' ignores movement; 'strict' needs a checked line inside the limit; 'lenient' also lets an
+    unchecked leg through."""
+    if move != "off" and not (r.get("move_ok") is True or (r.get("move_ok") is None and move == "lenient")):
+        return False
     if r.get("type") == "spread":
         if spread_mode == "all":
             return r.get("work_p") is not None
@@ -725,12 +903,12 @@ def _leg_ok(r, min_prob, kp_floor, spread_mode):
 
 def find_slips(rows, books, min_legs, max_legs, min_prob, min_odds, boost, stake, bonus, top, overlap,
                max_candidates=40, worst_leg=-400, kp_floor=0.0, spread_mode="rules", rank="work",
-               need_edge=False):
+               need_edge=False, move="off"):
     """Every qualifying single-book slip from one pool of moneyline and spread legs.
 
     Best chance to cash first: at working probabilities (rank='work') or at the market's (rank='market').
     A slip never uses a game twice. Returns a list of dicts."""
-    cands = [r for r in rows if _leg_ok(r, min_prob, kp_floor, spread_mode)]
+    cands = [r for r in rows if _leg_ok(r, min_prob, kp_floor, spread_mode, move)]
     priced_books = {b for r in rows for b in (r.get("prices") or {})}
     if any(b in priced_books for b in books):          # reference pricing only when no carried book was asked for
         books = [b for b in books if b in priced_books]
@@ -789,6 +967,11 @@ def broken_rules(s, min_prob, kp_floor, max_legs, worst_leg):
     """The rules a slip breaks, as short phrases. Empty means it is inside the rules."""
     out = []
     for r, pr in s["legs"]:
+        if r.get("move_ok") is False:
+            out.append(f"{_leg_name(r)}: line moved {r['move_against']:.1f} "
+                       f"{'pts' if r.get('move_unit') == 'pts' else 'points of win probability'} against")
+        elif "move_ok" in r and r["move_ok"] is None:
+            out.append(f"{_leg_name(r)}: movement not checked")
         if r.get("type") == "spread":
             if not r.get("number_ok"):
                 out.append(f"{r['play']}: number worse than the sharp book's")
@@ -824,14 +1007,14 @@ def print_slip(i, s, label, stake, boost, bonus, why=""):
         print(f"    {why}")
     for r, pr in s["legs"]:
         if r.get("type") == "spread":
-            print(f"    {r['play'][:22]:22} SP {fmt_am(pr):>5}  work {pct(r['work_p'], 0):>4}  fair {pct(r['mk_p'], 0):>4}  "
+            print(f"    {r['play'][:30]:30} SP {fmt_am(pr):>5}  work {pct(r['work_p'], 0):>4}  fair {pct(r['mk_p'], 0):>4}  "
                   f"sharp {r['sharp_line']:+g} ({r['sharp_src']})  mkt EV {100 * r['mkt_ev']:+.1f}%  "
                   f"adj gap {r['adj_gap']:+.1f}  {et_time(r['commence'])[1]:>8} ET  "
-                  f"[event {r['event_id']}] {','.join(r['flags'])}")
+                  f"[event {r['event_id']}] {','.join(r['flags'])}" + ("  [" + move_text(r) + "]" if "move_ok" in r else ""))
             continue
         print(f"    {r['play'][:22]:22} ML {fmt_am(pr):>5}  work {pct(r['work_p'], 0):>4}  mkt {pct(r['mk_p'], 0):>4}  "
               f"KenPom {pct(r['kp_p'], 0):>4}  {et_time(r['commence'])[1]:>8} ET  "
-              f"[event {r['event_id']}] {','.join(r['flags'])}")
+              f"[event {r['event_id']}] {','.join(r['flags'])}" + ("  [" + move_text(r) + "]" if "move_ok" in r else ""))
 
 
 def cmd_build(a):
@@ -873,10 +1056,57 @@ def cmd_build(a):
           + (f"  |  minimum {a.min_odds}" if a.min_odds else "") + (f"  |  boost {a.boost:g}%" if a.boost else "")
           + ("  |  bonus bet" if a.bonus else ""))
     rules = dict(worst_leg=a.worst_leg, kp_floor=a.kp_floor)
+    move = "off"
+    if a.movement:
+        mv = load_movement(a.movement)
+        if a.ml_move_limit is not None:
+            lim, how = a.ml_move_limit, "given"
+        elif a.ledger:
+            ml_legs = [r for r in read_ledger(a.ledger) if r["leg_result"] in ("W", "L") and r["market"] == "ml"]
+            if ml_legs:
+                w, hit, be, verdict = market_verdict(ml_legs)
+                leak = verdict.startswith("LEAK")
+                how = (f"the ledger has moneyline legs at {w}-{len(ml_legs) - w}, {pct(hit, 0)} against a "
+                       f"{pct(be, 0)} break-even: {'LEAK, so the tighter limit applies' if leak else verdict}")
+            else:
+                leak, how = False, "the ledger has no settled moneyline legs"
+            lim = MOVE_ML_LEAK if leak else MOVE_ML_LIMIT
+        else:
+            lim, how = MOVE_ML_LIMIT, "no --ledger given, so the LEAK flag was NOT read"
+        if not mv:
+            print("WARNING: no movement results were read from --movement. Every leg will count as unchecked.")
+        annotate_movement(pool, mv, lim, (a.move_ok or "").split(","))
+        move = "lenient" if a.allow_unchecked else "strict"
+        print(f"Movement check  |  sharp book: pinnacle  |  {len(mv)} games on file  |  spread limit "
+              f"{MOVE_SP_LIMIT:g} pt, moneyline limit {lim:g} pts of win probability ({how})")
+        carried = {x for q in pool for x in (q.get("prices") or {})}
+        ref_only = not any(b in carried for b in books)     # a book PropLine lacks: reference prices
+
+        def priced(r):
+            ps = [p for p in ((r.get("prices") or {}).get(b) for b in books) if p is not None]
+            if ref_only and r.get("type") != "spread" and r.get("best_ml"):
+                ps = [r["best_ml"][0]]
+            return any(p >= a.worst_leg for p in ps)
+        elig = [r for r in pool if _leg_ok(r, a.min_prob, a.kp_floor, "rules") and priced(r)]
+        seen = lambda rs: sorted({(_leg_name(r) if r.get("type") != "spread" else r["team"] + " spread",
+                                   move_text(r)[6:]) for r in rs})
+        bad = seen(r for r in elig if r["move_ok"] is False)
+        none = sorted({x for x, _ in seen(r for r in elig if r["move_ok"] is None)})
+        waiv = sorted({x for x, _ in seen(r for r in elig if r["move_waived"])})
+        if bad:
+            print("  Dropped, line moved against: " + "; ".join(f"{x} ({y})" for x, y in bad))
+        if none:
+            print(("  Kept unchecked (--allow-unchecked): " if a.allow_unchecked else
+                   "  Dropped, no sharp movement on file (pull propline_get_event_movement for the game and rerun): ")
+                  + "; ".join(none))
+        if waiv:
+            print("  Waived, known reason (--move-ok): " + "; ".join(waiv))
+        if not (bad or none or waiv):
+            print("  Every eligible leg has sharp movement on file and is inside the limits.")
     n, first = 0, None
     if not a.override_only:
         slips = find_slips(pool, books, a.min_legs, a.max_legs, a.min_prob, a.min_odds, boost, a.stake, a.bonus,
-                           a.top, a.allow_overlap, **rules)
+                           a.top, a.allow_overlap, move=move, **rules)
         for s in slips:
             n += 1
             first = first or s
@@ -885,7 +1115,7 @@ def cmd_build(a):
         if not a.override_only:
             print("\nNo slip inside the rules meets this promo. Two options follow.")
         if promo and not a.override_only:
-            alt = find_slips(pool, books, 2, 3, a.min_prob, "+100", 0.0, a.stake, False, 1, True, **rules)
+            alt = find_slips(pool, books, 2, 3, a.min_prob, "+100", 0.0, a.stake, False, 1, True, move=move, **rules)
             for s in alt:
                 n += 1
                 print_slip(n, s, "EDGE" if s["mev"] >= 0 else "FAIR", a.stake, 0.0, False,
@@ -922,8 +1152,10 @@ def cmd_build(a):
           "right. FAIR = a sound slip at a fair price, no edge. OVERRIDE = breaks a rule. "
           "Moneyline and spread legs share one pool; each is held to its own bar. "
           "Chance to cash treats legs as independent. "
-          "Flags to act on before recommending: B2B, SITE?, NEUTRAL, KP-, KP-VS-MKT. Movement and "
-          "availability are not checked here.")
+          "Flags to act on before recommending: B2B, SITE?, NEUTRAL, KP-, KP-VS-MKT. "
+          + ("Recommended slips use only legs whose sharp line is inside the movement limits; an OVERRIDE or "
+             "comparison slip names any leg that is not. Availability is not checked here."
+             if a.movement else "Movement and availability are not checked here (pass --movement to check movement)."))
 
 
 # ------------------------------------------------------------ ladder command
@@ -1341,13 +1573,9 @@ def cmd_audit(a):
             v = [r for r in legs if r["market"] == mk]
             if not v:
                 continue
-            w = sum(1 for r in v if r["leg_result"] == "W")
-            hit = w / len(v)
-            be = statistics.mean(implied(parse_american(r["leg_odds"])) for r in v)
+            w, hit, be, verdict = market_verdict(v, a.min_sample)
             ests = [float(r["est_prob"]) for r in v if r["est_prob"] not in ("", None)]
             est = statistics.mean(ests) if ests else None
-            verdict = "small sample" if len(v) < a.min_sample else (
-                "LEAK - restrict" if hit < be - 0.05 else "EDGE - lean in" if hit > be + 0.05 else "in line")
             print(f"  {mk:9} {f'{w}-{len(v) - w}':>7} {pct(hit, 0):>6} {pct(be, 0):>6} {pct(est, 0):>6}  {verdict}")
         tiers = sorted({r["tier"] for r in legs if r["tier"]})
         if tiers:
@@ -1510,6 +1738,66 @@ def cmd_selftest(_):
     ovr = find_slips(pool, ["betmgm"], 4, 4, 0.60, None, 0.0, 5.0, False, 1, True)[0]
     check("build: broken rules are named", broken_rules(ovr, 0.60, 0.70, 3, -400)
           == ["Theta ML: under the 70% KenPom floor", "4 legs"])
+    mvev = lambda i, h, w, sp, mlp=None, names=None: dict(id=i, home_team=h, away_team=w, steam=[], bookmakers=[
+        dict(key="betmgm", markets=[dict(key="spreads", description="Spread", outcomes=[
+            dict(name=h, open_point=-20, latest_point=-10), dict(name=w, open_point=20, latest_point=10)])]),
+        dict(key="pinnacle", markets=(
+            [dict(key="h2h", description="Moneyline", outcomes=[
+                dict(name=(names or (h, w))[0], open_price=mlp[0], latest_price=mlp[1]),
+                dict(name=(names or (h, w))[1], open_price=mlp[2], latest_price=mlp[3])])] if mlp else [])
+            + [dict(key="spreads", description="Spread -3", outcomes=[
+                dict(name=(names or (h, w))[0], open_point=-3, latest_point=-3),
+                dict(name=(names or (h, w))[1], open_point=3, latest_point=3)]),
+               dict(key="spreads", description="Spread", outcomes=[
+                dict(name=(names or (h, w))[0], open_point=sp[0], latest_point=sp[1]),
+                dict(name=(names or (h, w))[1], open_point=-sp[0], latest_point=-sp[1])])])])
+    mv = parse_movement([mvev("E1", "Columbia", "Hofstra", (-6, -4.5), (-255, -212, 208, 179)),
+                         mvev("E2", "South Dakota St.", "Milwaukee", (-5.5, -5.5), (-241, -236, 197, 198),
+                              names=("South Dakota State", "Zzz Visitors")),
+                         mvev("E3", "Alpha", "Beta", (-3, -3), names=("Qqq", "Zzz"))])
+    check("movement: the sharp book's main lines are read by side; one clean name pins the other; none is not guessed",
+          mv["E1"]["sp"] == {"home": (-6, -4.5), "away": (6, 4.5)} and mv["E2"]["ml"]["away"] == (197, 198)
+          and mv["E2"]["sp"]["away"] == (5.5, 5.5) and "sp" not in mv["E3"] and "ml" not in mv["E3"])
+    mlegs = [dict(ml("Hofstra @ Columbia", "Columbia", 0.72, 0.65, -220), event_id="E1", side="home"),
+             dict(type="spread", game="Hofstra @ Columbia", event_id="E1", side="home", play="Columbia -4.5",
+                  team="Columbia", flags=[]),
+             dict(type="spread", game="Hofstra @ Columbia", event_id="E1", side="away", play="Hofstra +4.5",
+                  team="Hofstra", flags=[]),
+             dict(ml("Milwaukee @ South Dakota St.", "South Dakota St.", 0.76, 0.67, -225), event_id="E2", side="home"),
+             dict(ml("Xi @ Upsilon", "Upsilon", 0.75, 0.70, -250), event_id="E9", side="home")]
+    stm = mvev("E5", "Lamar", "East Texas A&M", (-12.5, -12))
+    stm["steam"] = [dict(market="spreads", period=None, name="Lamar", books_quoting=12, books_moved=10,
+                         consensus_point_shift=1, avg_prob_shift=0),
+                    dict(market="spreads", period=None, name="East Texas A&M", books_quoting=12, books_moved=10,
+                         consensus_point_shift=-1, avg_prob_shift=0)]
+    sl = annotate_movement([dict(type="spread", game="g", event_id="E5", side=s_, play=p_, team=p_, flags=[])
+                            for s_, p_ in (("home", "Lamar"), ("away", "East Texas A&M"))], parse_movement([stm]))
+    check("movement: cross-book steam against a side is reported, and steam toward it is not",
+          sl[0]["move_ok"] is True and "STEAM against: 10 of 12 books moved the number 1.0 pts" in move_text(sl[0])
+          and sl[1]["move_steam"] is None)
+    annotate_movement(mlegs, mv)
+    check("movement: a moneyline 3.9 points against passes the 4-point limit; a spread 1.5 points against fails; "
+          "a move toward the side passes; a game with no file is unchecked",
+          mlegs[0]["move_ok"] is True and abs(mlegs[0]["move_against"] - 3.88) < 0.01
+          and mlegs[1]["move_ok"] is False and mlegs[1]["move_against"] == 1.5
+          and mlegs[2]["move_ok"] is True and mlegs[2]["move_against"] == -1.5
+          and mlegs[3]["move_ok"] is True and mlegs[4]["move_ok"] is None)
+    three = lambda mode: find_slips([mlegs[0], mlegs[3], mlegs[4]], ["betmgm"], 3, 3, 0.60, None, 0.0, 5.0, False,
+                                    1, True, kp_floor=0.70, move=mode)
+    check("build: with movement on file an unchecked leg is dropped unless allowed, and movement breaks are named",
+          not three("strict") and len(three("lenient")) == 1 and len(three("off")) == 1
+          and broken_rules(three("lenient")[0], 0.60, 0.70, 3, -400) == ["Upsilon ML: movement not checked"]
+          and "Columbia -4.5: line moved 1.5 pts against" in broken_rules(dict(legs=[(mlegs[1], -110)]), 0.60, 0.70, 3, -400))
+    annotate_movement(mlegs, mv, MOVE_ML_LEAK)
+    leak_fail = mlegs[0]["move_ok"] is False and mlegs[3]["move_ok"] is True
+    annotate_movement(mlegs, mv, MOVE_ML_LEAK, ["Columbia"])
+    check("movement: under a LEAK flag the moneyline limit is 2 points, and a known reason waives a move",
+          leak_fail and mlegs[0]["move_ok"] is True and mlegs[0]["move_waived"] and mlegs[1]["move_ok"] is True
+          and "waived" in move_text(mlegs[0]))
+    lg = lambda w, l: [dict(leg_result="W", leg_odds="-233")] * w + [dict(leg_result="L", leg_odds="-233")] * l
+    check("audit: 11-6 at a 70% break-even is LEAK, 12-5 is in line, 5-4 is a small sample",
+          market_verdict(lg(11, 6))[3].startswith("LEAK") and market_verdict(lg(12, 5))[3] == "in line"
+          and market_verdict(lg(5, 4))[3] == "small sample")
     r = price_parlay([(-115, .6, ""), (-230, .7, ""), (-275, .7, "")], book=230, boost=0.3, stake=5)
     check("parlay: tax 9.8%, boosted profit $14.95", abs(r["book_tax"] - 0.098) < 0.002 and abs(r["profit"] - 14.95) < 0.01)
     print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
@@ -1557,6 +1845,14 @@ def main():
     bd.add_argument("--top", type=int, default=3, help="how many slips to return")
     bd.add_argument("--allow-overlap", action="store_true", help="let slips share a game")
     bd.add_argument("--override-only", action="store_true", help="show only the rule-breaking option")
+    bd.add_argument("--movement", nargs="+", metavar="PATH",
+                    help="saved propline_get_event_movement results (files or folders); applies the movement rule")
+    bd.add_argument("--move-ok", help="comma-separated teams whose line move has a known reason (waives the rule)")
+    bd.add_argument("--ledger", help="ledger CSV: read with --movement to see whether moneyline legs are marked LEAK")
+    bd.add_argument("--ml-move-limit", type=float, default=None,
+                    help="moneyline movement limit in points of win probability (default 4, or 2 under a LEAK flag)")
+    bd.add_argument("--allow-unchecked", action="store_true",
+                    help="keep legs that have no sharp movement on file (default: drop them)")
     bd.set_defaults(fn=cmd_build)
 
     sp = sub.add_parser("spreads", help="spread scan: every side scored against the sharp line and KenPom's adjusted gap")
@@ -1570,6 +1866,9 @@ def main():
     sp.add_argument("--all", action="store_true", help="list every side, not only adjusted gaps of 2+")
     sp.add_argument("--include-live", action="store_true")
     sp.add_argument("--json", help="save every row (both sides, every book) for: build --spreads")
+    sp.add_argument("--movement", nargs="+", metavar="PATH",
+                    help="saved propline_get_event_movement results (files or folders); applies the movement rule")
+    sp.add_argument("--move-ok", help="comma-separated teams whose line move has a known reason (waives the rule)")
     sp.set_defaults(fn=cmd_spreads)
 
     l = sub.add_parser("ladder", help="overs-only alt-line board for one game")
